@@ -16,8 +16,8 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-VERSION = '4.9.0'     # служебный номер для обновления: только растёт. Людям показывается SHOWN
-SHOWN = '3.3'
+VERSION = '4.9.1'     # служебный номер для обновления: только растёт. Людям показывается SHOWN
+SHOWN = '3.3.1'
 TITLE = 'Яйцатюб'
 WIN = os.name == 'nt'
 FROZEN = getattr(sys, 'frozen', False)
@@ -562,6 +562,9 @@ def ytdlp_cmd():
 # файл качает curl из Windows, у которого соединение устроено иначе. Ещё раньше пробуем старый адрес IPv4: по IPv6
 # у некоторых провайдеров YouTube рвётся чаще. Сработавший способ запоминается.
 NET_MODES = {'': [], 'ipv4': ['--force-ipv4'], 'chrome': ['--force-ipv4', '--impersonate', 'chrome'], 'curl': ['--force-ipv4', '--downloader', 'curl']}
+# ffmpeg при скачивании отрывка не получает --socket-timeout от yt-dlp и без -rw_timeout может висеть вечно
+CLIP_FFMPEG_ARGS = 'ffmpeg_i:-rw_timeout 12000000 -reconnect 1 -reconnect_streamed 1 -reconnect_on_network_error 1 -reconnect_max_retries 2 -reconnect_delay_max 2'
+CLIP_STALL = 20       # секунд без прогресса от ffmpeg на отрывке, после которых переходим к запасному способу
 
 
 # YouTube иногда требует «подтвердить, что ты не бот»: так он отвечает на подозрительный адрес (часто из-за VPN).
@@ -621,6 +624,7 @@ def build_args(job, st, simple=False):
         '--paths', str(out_dir(st)), '--output', '%(title).120B [%(id)s]' + clip_name(job.get('clip')) + (' src' if job.get('_cut') else '') + (' EQ' if eq else '') + '.%(ext)s',
         '--print', 'before_dl:JT_ID:%(id)s',
         '--print', 'before_dl:JT_TITLE:%(title)j',
+        '--print', 'before_dl:JT_DUR:%(duration)s',
         '--print', 'after_move:JT_FILE:%(filepath)j',
         '--print', 'after_move:JT_INFO:%(vcodec)s|%(acodec)s|%(duration)s',
         '--progress-template',
@@ -647,6 +651,7 @@ def build_args(job, st, simple=False):
         a += ['--merge-output-format', 'mkv'] if recode else ['--merge-output-format', box, '--remux-video', box]
     if job.get('clip') and not job.get('_cut'):   # отрывок: yt-dlp качает только этот кусок; у видео края режутся точно по времени
         a += ['--download-sections', '*%s-%s' % (job['clip'][0], job['clip'][1] if job['clip'][1] is not None else 'inf')]
+        a += ['--downloader-args', CLIP_FFMPEG_ARGS]
         a += ['--force-keyframes-at-cuts'] if job['kind'] == 'video' else []
     return a + ['--', job['url']]
 
@@ -759,7 +764,7 @@ def renew(text):
     if old and not re.search(r'ffmpeg.{0,40}not (found|installed)|install ffmpeg', text):
         prepare(True, ('yt-dlp',))
     return (ytdlp_version(), have(TOOLS[1])) != before
-NET_ERRORS = (r'http error (403|429|5\d\d)|bytes read|more expected|incomplete|timed out|timeout|'
+NET_ERRORS = (r'http error (403|429|5\d\d)|server returned 5|ffmpeg timed out|bytes read|more expected|incomplete|timed out|timeout|'
               r'connection (reset|aborted)|remote end closed|10054|10060|giving up after|ssl|record layer|impersonat')
 HINTS = (
     (r'not a bot|sign in to confirm|login required|use --cookies', BOT_HINT),
@@ -820,6 +825,11 @@ def sweep(folder, vid):
                 pass
 
 
+def recent_lines(tail, n=40):
+    """Последние осмысленные строки журнала без Python-трассировки, которую --verbose дописывает после каждой ошибки."""
+    return [x for x in tail if not x.startswith(('  File ', 'Traceback'))][-n:]
+
+
 def run_once(job, st, simple):
     env = dict(os.environ, PATH=str(BIN) + os.pathsep + os.environ.get('PATH', ''), PYTHONIOENCODING='utf-8')
     proc = subprocess.Popen(build_args(job, st, simple), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -829,53 +839,94 @@ def run_once(job, st, simple):
         job['proc'] = proc
         if job['status'] == 'cancel':
             kill(proc)
-    tail, err = [], ''
+    tail, err, want_err = [], '', False
     job['_tail'] = tail                        # журнал доступен и пока загрузка идёт
-    for line in proc.stdout:
-        line = line.rstrip('\r\n')
-        if line.startswith('JT_P|'):
-            f = line.split('|')
-            if len(f) >= 7:
-                done, total = num(f[2]), num(f[3]) or num(f[4])
-                with LOCK:
-                    if f[1] == 'finished':
-                        job.update(pct=100, stage='Собираю файл')
-                    else:
-                        if done and done > job.get('got', 0):          # данные идут: старое предупреждение уже неважно
-                            job.update(got=done, note='')
-                        job.update(stage='Качаю', speed=num(f[5]), eta=num(f[6]), size=total,
-                                   pct=round(100 * done / total, 1) if done is not None and total else job['pct'])
-            continue
-        if line.startswith('JT_ID:'):
-            job['vid'] = line[6:].strip()
-            job['stage'] = 'Подключаюсь к серверу с видео'       # видео найдено, дальше пойдут данные
-        elif line.startswith('JT_TITLE:'):
-            try:
-                with LOCK:
-                    job['title'] = json.loads(line[9:])
-            except ValueError:
-                pass
-        elif line.startswith('JT_INFO:'):
-            job['vc'], job['ac'], job['dur'] = (line[8:].split('|') + ['', '', ''])[:3]
-        elif line.startswith('JT_FILE:'):
-            try:
-                with LOCK:
-                    job['file'] = json.loads(line[8:])
-            except ValueError:
-                pass
-        else:
-            tail.append(line)
-            del tail[:-400]
-            if line.startswith('ERROR:'):
-                err = line[6:].strip()
+    clip_dl = bool(job.get('clip') and not job.get('_cut'))
+    watch = {'on': False, 'ts': 0.0, 'stalled': False, 'sec': -1.0, 'mark': ''}
+    done_ev = threading.Event()
+    if clip_dl:
+        def watchdog():
+            while not done_ev.wait(1.0):
+                if watch['on'] and time.monotonic() - watch['ts'] > CLIP_STALL:
+                    watch['stalled'] = True
+                    kill(proc)
+                    return
+        threading.Thread(target=watchdog, daemon=True).start()
+    try:
+        for line in proc.stdout:
+            line = line.rstrip('\r\n')
+            if line.startswith('JT_P|'):
+                f = line.split('|')
+                if len(f) >= 7:
+                    done, total = num(f[2]), num(f[3]) or num(f[4])
+                    with LOCK:
+                        if f[1] == 'finished':
+                            job.update(pct=100, stage='Собираю файл')
+                        else:
+                            if done and done > job.get('got', 0):          # данные идут: старое предупреждение уже неважно
+                                job.update(got=done, note='')
+                            job.update(stage='Качаю', speed=num(f[5]), eta=num(f[6]), size=total,
+                                       pct=round(100 * done / total, 1) if done is not None and total else job['pct'])
                 continue
-            m = re.search(r'Retrying.*?\((\d+)/(\d+)\)', line)
-            with LOCK:
-                if m:                                 # yt-dlp повторяет запрос сам: человеку это не ошибка, а «подключаюсь»
-                    job.update(stage='Подключаюсь к серверу с видео', note='')
-                elif re.match(r'\[(Merger|ExtractAudio|VideoRemuxer|VideoConvertor|FixupM3u8|FixupM4a)\]', line):
-                    job['stage'] = 'Собираю файл'
+            if line.startswith('JT_ID:'):
+                job['vid'] = line[6:].strip()
+                job['stage'] = 'Подключаюсь к серверу с видео'       # видео найдено, дальше пойдут данные
+            elif line.startswith('JT_TITLE:'):
+                try:
+                    with LOCK:
+                        job['title'] = json.loads(line[9:])
+                except ValueError:
+                    pass
+            elif line.startswith('JT_DUR:'):
+                job['dur'] = line[7:].strip()
+            elif line.startswith('JT_INFO:'):
+                job['vc'], job['ac'], job['dur'] = (line[8:].split('|') + ['', '', ''])[:3]
+            elif line.startswith('JT_FILE:'):
+                try:
+                    with LOCK:
+                        job['file'] = json.loads(line[8:])
+                except ValueError:
+                    pass
+            else:
+                tail.append(line)
+                del tail[:-400]
+                if line.startswith('ERROR:'):
+                    msg = line[6:].strip()
+                    if msg:
+                        err, want_err = msg, False
+                    else:
+                        want_err = True
+                    continue
+                if want_err and line.strip():
+                    err, want_err = line.strip(), False
+                if clip_dl:
+                    if not watch['on'] and ('Invoking ffmpeg downloader' in line or 'ffmpeg command line:' in line):
+                        watch['on'], watch['ts'] = True, time.monotonic()
+                    mt = re.search(r'\btime=(\d+):(\d+):(\d+(?:\.\d+)?)', line)
+                    if mt:
+                        sec = int(mt.group(1)) * 3600 + int(mt.group(2)) * 60 + float(mt.group(3))
+                        mark = mt.group(0)
+                        if sec > watch['sec'] or mark != watch['mark']:
+                            watch['sec'], watch['mark'], watch['ts'] = sec, mark, time.monotonic()
+                        clip = job['clip']
+                        end = clip[1] if clip[1] is not None else num(job.get('dur'))
+                        span = max(0.5, end - clip[0]) if end and end > clip[0] else None
+                        with LOCK:
+                            job.update(stage='Качаю отрывок', note='',
+                                       pct=min(99.9, round(100 * sec / span, 1)) if span else job['pct'])
+                        continue
+                m = re.search(r'Retrying.*?\((\d+)/(\d+)\)', line)
+                with LOCK:
+                    if m:                                 # yt-dlp повторяет запрос сам: человеку это не ошибка, а «подключаюсь»
+                        job.update(stage='Подключаюсь к серверу с видео', note='')
+                    elif re.match(r'\[(Merger|ExtractAudio|VideoRemuxer|VideoConvertor|FixupM3u8|FixupM4a)\]', line):
+                        job['stage'] = 'Собираю файл'
+    finally:
+        done_ev.set()
     code = proc.wait()
+    if watch['stalled'] and job['status'] != 'cancel':
+        tail.append('ERROR: ffmpeg timed out while downloading clip')
+        return code or 1, 'ffmpeg timed out', tail
     return code, err, tail
 
 
@@ -883,18 +934,26 @@ def run_job(job):
     st = load()
     try:
         out_dir(st).mkdir(parents=True, exist_ok=True)
-        def attempts(st):
-            modes = sorted(NET_MODES, key=lambda m: m != st['net_mode'])      # начать с того способа, что сработал в прошлый раз
-            for attempt in range(1, ATTEMPTS + 1):
-                st = dict(st, net_mode=modes[attempt - 1])
+        def attempts(st, clip_fast=False):
+            # для отрывка через ffmpeg режимы chrome/curl не влияют на загрузчик — пробуем только обычный и ipv4
+            if clip_fast:
+                modes = [st['net_mode']] if st['net_mode'] in ('ipv4', 'chrome', 'curl') else ['', 'ipv4']
+            else:
+                modes = sorted(NET_MODES, key=lambda m: m != st['net_mode'])[:ATTEMPTS]      # начать с того способа, что сработал в прошлый раз
+            for attempt, mode in enumerate(modes, 1):
+                st = dict(st, net_mode=mode)
                 code, err, tail = run_once(job, st, False)
                 job['_log'] = job.get('_log', []) + [f'=== попытка {attempt}, способ: {st["net_mode"] or "обычный"} ===', *tail]
                 if not code and job['status'] != 'cancel' and load()['net_mode'] != st['net_mode']:
                     keep = load()
                     keep['net_mode'] = st['net_mode']
                     save(keep)
-                flaky = re.search(NET_ERRORS, (err + ' ' + ' '.join(x for x in tail[-12:] if 'Got error' in x or 'Giving up' in x)).lower())
-                if not code or job['status'] == 'cancel' or attempt == ATTEMPTS or not flaky:
+                ctx = err + ' ' + ' '.join(
+                    x for x in recent_lines(tail, 40)
+                    if re.search(r'got error|giving up|http error|server returned|error opening input|timed out|timeout|connection', x, re.I)
+                )
+                flaky = re.search(NET_ERRORS, ctx.lower())
+                if not code or job['status'] == 'cancel' or attempt == len(modes) or not flaky:
                     break
                 # обрыв или отказ на середине: новый заход берёт свежие ссылки и продолжает с того же места (кусок .part цел)
                 job.update(stage='Подключаюсь другим способом', note='', got=0)
@@ -906,11 +965,12 @@ def run_job(job):
                     break
             return code, err, tail, st
 
-        code, err, tail, st = attempts(st)
-        text = lambda: (err + ' ' + ' '.join(tail[-40:])).lower()
+        code, err, tail, st = attempts(st, clip_fast=bool(job.get('clip') and not job.get('_cut')))
+        text = lambda: (err + ' ' + ' '.join(recent_lines(tail, 40))).lower()
         blind = lambda: (not code and job['kind'] == 'video' and job.get('file') and os.path.isfile(job['file'])
                          and not has_video(job['file']))               # видео скачалось без картинки
-        if (code or blind()) and job['status'] != 'cancel' and job.get('clip') and not job.get('_cut'):
+        if (code or blind()) and job['status'] != 'cancel' and job.get('clip') and not job.get('_cut') \
+                and not re.search(BOT, text()) and not re.search(COOKIE_FAIL, text()):
             # отрывки yt-dlp качает через ffmpeg, а ему YouTube часто отказывает (503) или отдаёт один звук.
             # Тогда качаем целиком и вырезаем сами
             if job.get('file'):
@@ -936,7 +996,9 @@ def run_job(job):
         if code and job['status'] != 'cancel' and not job.get('_renewed') and re.search(STALE, text()) and renew(text()):
             job.update(pct=0, got=0, stage='Компоненты обновлены, пробую снова', _renewed=True)
             code, err, tail, st = attempts(st)
-        if code and job['status'] != 'cancel' and re.search(r'format|sort|merg|remux|conver|codec|postprocess', (err or ' '.join(tail)).lower()):
+        plain_err = err or ' '.join(x for x in recent_lines(tail, 20) if not x.startswith('[debug]'))
+        if code and job['status'] != 'cancel' and not re.search(NET_ERRORS, plain_err.lower()) \
+                and re.search(r'format|sort|merg|remux|conver|codec|postprocess', plain_err.lower()):
             job.update(pct=0, stage='Пробую проще')
             code, err, tail = run_once(job, st, True)
         if code == 0 and job['status'] != 'cancel' and job.get('file') and os.path.isfile(job['file']):
@@ -1001,7 +1063,7 @@ def preview_run(url, n):
                 '--socket-timeout', '25', '--retries', '4', '--force-overwrites', '--no-mtime',
                 '--paths', str(PREV_DIR), '--output', 'clip.%(ext)s', '--print', 'before_dl:JT_TITLE:%(title)j',
                 '--print', 'post_process:JT_PP',
-                '--format', 'ba/b', '--download-sections', cut,
+                '--format', 'ba/b', '--download-sections', cut, '--downloader-args', CLIP_FFMPEG_ARGS,
                 '--extract-audio', '--audio-format', 'mp3', '--audio-quality', '5'] + net_args(st) + ['--', url]
             proc = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                                     env=env, creationflags=NOWIN, encoding='utf-8', errors='replace')

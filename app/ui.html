@@ -1305,7 +1305,7 @@ function jobText(j) {
   if (j.status == 'error') return j.error;
   if (j.status == 'done') return 'Готово' + (j.size ? ' · ' + human(j.size) : '');
   const p = [j.stage || 'Собираю данные'];
-  if (/^Перекодирую/.test(j.stage)) p.push(num(j.pct, 0) + '%');
+  if (/^(Перекодирую|Качаю отрывок|Вырезаю отрывок)/.test(j.stage) && j.pct > 0) p.push(num(j.pct, 0) + '%');
   if (j.stage == 'Качаю') {
     p.push(num(j.pct, 0) + '%');
     if (j.size) p.push(human(j.size));
@@ -1332,7 +1332,8 @@ function jobRow(j) {
     fill.style.width = (j.status == 'done' ? 100 : j.pct) + '%';
     if (r.stage != j.stage || j.status != 'run') { r.stage = j.stage; r.since = Date.now(); }
     const idle = (Date.now() - r.since) / 1000;       // этап без процентов стоит давно: показать, сколько уже ждём
-    st.textContent = jobText(j) + (j.status == 'run' && j.stage != 'Качаю' && !/^Перекодирую/.test(j.stage) && idle > 6 ? ' · ' + clock(idle) : '');
+    const hasPct = j.stage == 'Качаю' || (/^(Перекодирую|Качаю отрывок|Вырезаю отрывок)/.test(j.stage) && j.pct > 0);
+    st.textContent = jobText(j) + (j.status == 'run' && !hasPct && idle > 6 ? ' · ' + clock(idle) : '');
     if (j.status == 'error' && j.raw) st.append(el('span', 'raw', j.raw));
     if (j.status == 'run' && j.note) st.append(el('span', 'raw', j.note));      // что сейчас говорит yt-dlp
     const live = j.status == 'wait' || j.status == 'run';
